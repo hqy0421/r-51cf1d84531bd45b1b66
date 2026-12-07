@@ -37,6 +37,10 @@ class Piece:
 class Side:
     piece: str
     edge: str
+    # Arc-length fractions bounding a selected sub-span of the edge.
+    # Defaults cover the whole edge, so ordinary pairings are unchanged.
+    start: float = 0.0
+    end: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,29 @@ class Match:
 
 
 @dataclass(frozen=True)
+class FacingSpec:
+    """A same-size facing derived from one selected stretch of a neck arc.
+
+    ``start``/``end`` are arc-length fractions along the source edge in its
+    authored direction. The facing is rebuilt for every working size from the
+    resolved graded geometry, so grading edits flow through automatically.
+    """
+
+    id: str
+    name: str
+    piece: str
+    edge: str
+    start: float = 0.0
+    end: float = 1.0
+    width: float = 30.0
+    allowance: float = 10.0
+    tolerance: float = 1.0
+    inward: bool = True
+    mark_start: str = "Neck start"
+    mark_end: str = "Neck end"
+
+
+@dataclass(frozen=True)
 class Project:
     name: str
     base: str
@@ -57,6 +84,7 @@ class Project:
     pieces: dict[str, Piece]
     deltas: dict[str, dict[str, dict[str, Point]]]
     matches: tuple[Match, ...]
+    facings: tuple[FacingSpec, ...] = ()
 
     def offset(self, size: str, piece: str, point: str) -> Point:
         if size not in self.sizes:
@@ -144,9 +172,47 @@ def validate_match(entry, pieces):
             edge.id == side.edge for edge in pieces[side.piece].edges
         ):
             raise ValueError(f"Unknown match side {side.piece}/{side.edge}")
+        if not 0.0 <= side.start < side.end <= 1.0:
+            raise ValueError(f"Match span fractions must satisfy 0 <= start < end <= 1")
     if type(entry.reverse) is not bool:
         raise ValueError("Match direction must be a boolean")
     number(entry.tolerance, "tolerance", 0, 100)
+
+
+def read_facing(raw, pieces):
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid neck facing record")
+    spec_id = label(raw["id"])
+    name = label(raw.get("name") or spec_id)
+    piece_id = label(raw["piece"])
+    edge_id = label(raw["edge"])
+    if piece_id not in pieces:
+        raise ValueError(f"Facing {spec_id} references an unknown piece {piece_id!r}")
+    edge_ids = {edge.id for edge in pieces[piece_id].edges}
+    if edge_id not in edge_ids:
+        raise ValueError(f"Facing {spec_id} references an unknown edge {piece_id}/{edge_id}")
+    start = number(raw.get("start", 0.0), "facing start fraction", 0.0, 1.0)
+    end = number(raw.get("end", 1.0), "facing end fraction", 0.0, 1.0)
+    if not start < end:
+        raise ValueError("A facing segment needs a start fraction before its end")
+    width = number(raw["width"], "facing width", 1.0, 300.0)
+    allowance = number(raw.get("allowance", 10.0), "facing allowance", 0.0, 60.0)
+    tolerance = number(raw.get("tolerance", 1.0), "facing tolerance", 0.0, 100.0)
+    inward = raw.get("inward", True)
+    if type(inward) is not bool:
+        raise ValueError("Facing side flag must be a boolean")
+    mark_start = label(raw.get("mark_start") or "Neck start")
+    mark_end = label(raw.get("mark_end") or "Neck end")
+    return FacingSpec(spec_id, name, piece_id, edge_id, start, end, width,
+                      allowance, tolerance, inward, mark_start, mark_end)
+
+
+def facing_dict(spec: FacingSpec):
+    return {"id": spec.id, "name": spec.name, "piece": spec.piece, "edge": spec.edge,
+            "start": spec.start, "end": spec.end, "width": spec.width,
+            "allowance": spec.allowance, "tolerance": spec.tolerance,
+            "inward": spec.inward, "mark_start": spec.mark_start,
+            "mark_end": spec.mark_end}
 
 
 def decode(raw):
@@ -172,13 +238,28 @@ def decode(raw):
             deltas[size][key] = {k: vector(v, "delta") for k, v in points.items()}
     matches = tuple(
         Match(label(row["id"]), label(row["name"]),
-              Side(*map(label, row["left"])), Side(*map(label, row["right"])),
+              read_side(row["left"]), read_side(row["right"]),
               row["reverse"], row["tolerance"]) for row in raw.get("matches", [])
     )
     unique([item.id for item in matches])
     for item in matches:
         validate_match(item, pieces)
-    return Project(label(raw["name"]), base, sizes, pieces, deltas, matches)
+    facings = tuple(read_facing(item, pieces) for item in raw.get("facings", []))
+    unique([item.id for item in facings])
+    return Project(label(raw["name"]), base, sizes, pieces, deltas, matches, facings)
+
+
+def read_side(raw):
+    if not isinstance(raw, (list, tuple)) or len(raw) not in (2, 4):
+        raise ValueError("A match side is [piece, edge] or [piece, edge, start, end]")
+    piece_id, edge_id = label(raw[0]), label(raw[1])
+    if len(raw) == 2:
+        return Side(piece_id, edge_id)
+    start = number(raw[2], "side start fraction", 0.0, 1.0)
+    end = number(raw[3], "side end fraction", 0.0, 1.0)
+    if not start < end:
+        raise ValueError("A match span needs start < end")
+    return Side(piece_id, edge_id, start, end)
 
 
 def load(path: Path) -> Project:
@@ -186,6 +267,12 @@ def load(path: Path) -> Project:
         return decode(json.loads(path.read_text(encoding="utf-8")))
     except (KeyError, AttributeError, TypeError, OverflowError) as exc:
         raise ValueError("Malformed SeamGrade project") from exc
+
+
+def side_dict(side: Side):
+    if side.start == 0.0 and side.end == 1.0:
+        return [side.piece, side.edge]
+    return [side.piece, side.edge, side.start, side.end]
 
 
 def encode(project: Project):
@@ -200,11 +287,12 @@ def encode(project: Project):
         pieces.append({"id": piece.id, "name": piece.name, "points": piece.points,
                        "allowance": piece.allowance, "edges": edges,
                        "notches": [vars(item) for item in piece.notches]})
-    matches = [dict(id=row.id, name=row.name, left=[row.left.piece, row.left.edge],
-                    right=[row.right.piece, row.right.edge], reverse=row.reverse,
+    matches = [dict(id=row.id, name=row.name, left=side_dict(row.left),
+                    right=side_dict(row.right), reverse=row.reverse,
                     tolerance=row.tolerance) for row in project.matches]
+    facings = [facing_dict(spec) for spec in project.facings]
     return dict(version=1, name=project.name, base=project.base, sizes=project.sizes,
-                pieces=pieces, deltas=project.deltas, matches=matches)
+                pieces=pieces, deltas=project.deltas, matches=matches, facings=facings)
 
 
 def write_text(path: Path, content: str):

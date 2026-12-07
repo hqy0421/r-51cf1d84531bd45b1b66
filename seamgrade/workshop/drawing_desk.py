@@ -4,7 +4,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from seamgrade import model, patterns, walking
+from seamgrade import facing, model, patterns, walking
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "samples" / "lantern.json"
@@ -31,6 +31,7 @@ class Desk(ttk.Frame):
         self.status = tk.StringVar()
         self.point_label = tk.StringVar()
         self.walk_label = tk.StringVar()
+        self.facing_dialog = None
         self.pack(fill="both", expand=True)
         self.make_ui()
         self.reset_project()
@@ -50,6 +51,7 @@ class Desk(ttk.Frame):
                               ("Export SVG…", self.export_dialog)):
             ttk.Button(bar, text=title, command=action).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="Open workroom…", command=self.open_workroom).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="Neck facing…", command=self.open_facing_dialog).pack(side="left", padx=(0, 6))
         ttk.Label(bar, text="Size").pack(side="left", padx=(16, 6))
         self.size_box = ttk.Combobox(bar, state="readonly", width=8)
         self.size_box.pack(side="left")
@@ -129,9 +131,35 @@ class Desk(ttk.Frame):
         self.refresh_matches()
         self.piece_changed()
 
-    def refresh_matches(self, select=0):
-        self.match_box["values"] = [row.name + " · " + row.id for row in self.project.matches] + ["New pairing…"]
-        self.match_box.current(select)
+    def match_entries(self):
+        """Walk matches shown in the selector: stored pairs plus derived facings."""
+        entries = list(self.project.matches)
+        if self.proof is not None:
+            for result in self.proof.facing_results.values():
+                if result.ok and result.match is not None:
+                    entries.append(result.match)
+        return entries
+
+    def _match_label(self, row):
+        return row.name + " · " + row.id
+
+    def _current_match_key(self):
+        row = self.selected_match()
+        return row.id if row is not None else None
+
+    def refresh_matches(self, select=None):
+        entries = self.match_entries()
+        self.match_box["values"] = [self._match_label(row) for row in entries] + ["New pairing…"]
+        if isinstance(select, str):
+            index = next((i for i, row in enumerate(entries) if row.id == select), None)
+        elif isinstance(select, int):
+            index = select
+        else:
+            current = self.match_box.current()
+            index = current if 0 <= current < len(entries) else 0
+        if index is None:
+            index = 0
+        self.match_box.current(min(max(index, 0), len(entries)))
         self.match_changed()
 
     def piece_changed(self, event=None):
@@ -144,7 +172,14 @@ class Desk(ttk.Frame):
         self.proof = patterns.prepare(self.project, self.size_box.get())
         self.distance.set(0)
         self.point_changed()
+        self.refresh_matches(select=self._current_match_key())
         self.refresh_walk()
+        if self.facing_dialog is not None:
+            try:
+                if self.facing_dialog.winfo_exists():
+                    self.facing_dialog.refresh()
+            except tk.TclError:
+                self.facing_dialog = None
 
     def point_changed(self, event=None):
         key = self.piece_ids[self.piece_box.current()]
@@ -171,13 +206,26 @@ class Desk(ttk.Frame):
 
     def selected_match(self):
         index = self.match_box.current()
-        return self.project.matches[index] if 0 <= index < len(self.project.matches) else None
+        entries = self.match_entries()
+        if 0 <= index < len(entries):
+            return entries[index]
+        return None
+
+    def _binding_index(self, side):
+        for index, bound in enumerate(self.bindings):
+            if bound.piece == side.piece and bound.edge == side.edge:
+                return index
+        return 0
 
     def match_changed(self, event=None):
         row = self.selected_match()
-        left = self.bindings.index(row.left) if row else 0
-        right = self.bindings.index(row.right) if row else next(
-            (index for index, side in enumerate(self.bindings) if side.piece != self.bindings[0].piece), 0)
+        if row:
+            left = self._binding_index(row.left)
+            right = self._binding_index(row.right)
+        else:
+            left = 0
+            right = next((index for index, side in enumerate(self.bindings)
+                          if side.piece != self.bindings[0].piece), 0)
         self.left_box.current(left)
         self.right_box.current(right)
         self.reverse.set(row.reverse if row else False)
@@ -187,17 +235,17 @@ class Desk(ttk.Frame):
 
     def apply_match(self):
         try:
-            row = self.selected_match()
+            chosen = self.selected_match()
+            stored_ids = {entry.id for entry in self.project.matches}
             left = self.bindings[self.left_box.current()]
             right = self.bindings[self.right_box.current()]
-            if row is None:
+            if chosen is not None and chosen.id in stored_ids:
+                key, name = chosen.id, chosen.name
+            else:
                 counter = 1
-                ids = {entry.id for entry in self.project.matches}
-                while f"pair-{counter}" in ids:
+                while f"pair-{counter}" in stored_ids:
                     counter += 1
                 key, name = f"pair-{counter}", f"{left.edge} to {right.edge}"
-            else:
-                key, name = row.id, row.name
             row = model.Match(key, name, left, right, self.reverse.get(), float(self.tolerance.get()))
             revised = self.project.edit_match(row)
         except ValueError as exc:
@@ -236,9 +284,43 @@ class Desk(ttk.Frame):
         if self.proof.issues:
             details = " · ".join(f"{key}: {error}" for key, error in self.proof.issues.items())
             self.status.set(f"Export blocked · {details}")
+            return
+        review = sum(not walk.fits for walk in self.proof.walks.values())
+        text = (f"{self.proof.size} · {len(self.proof.cuts)} cut pieces · "
+                f"{review} seam(s) to review")
+        blocked = [result for result in self.proof.facing_results.values() if not result.ok]
+        if blocked:
+            notes = []
+            for result in blocked:
+                location = result.problem.location if result.problem else None
+                where = (f"f={location.fraction:.2f} @({location.point[0]:.0f},"
+                         f"{location.point[1]:.0f}) {location.kind}"
+                         if location is not None else "invalid")
+                notes.append(f"facing {result.spec.id} blocked at {where}")
+            text += " · CUT BLOCKED (this facing only): " + " · ".join(notes)
+        self.status.set(text)
+
+    def open_facing_dialog(self):
+        from seamgrade.workshop.facing_dialog import FacingDialog
+
+        if self.facing_dialog is not None and self.facing_dialog.winfo_exists():
+            self.facing_dialog.lift()
+            self.facing_dialog.focus_set()
+            self.facing_dialog.refresh()
+            return self.facing_dialog
+        self.facing_dialog = FacingDialog(self)
+        return self.facing_dialog
+
+    def add_facing_spec(self, spec):
+        self.project = facing.add_spec(self.project, spec)
+        self.dirty = True
+        self.size_changed()
+        result = self.proof.facing_results.get(spec.id) if self.proof else None
+        if result is not None and result.ok and result.match is not None:
+            self.refresh_matches(select=result.match.id)
         else:
-            review = sum(not walk.fits for walk in self.proof.walks.values())
-            self.status.set(f"{self.proof.size} · {len(self.proof.cuts)} cut pieces · {review} seam(s) to review")
+            self.refresh_matches(select=self._current_match_key())
+        self.update_status()
 
     def walk_cursor(self, value=None):
         self.cursor_label.configure(text=f"From paired start · {self.distance.get():.1f} mm")
@@ -284,12 +366,32 @@ class Desk(ttk.Frame):
         if row and row.id in self.proof.walks:
             pair_points = walking.walk_positions(row, self.proof.pieces, self.distance.get())
             for index, (side, point) in enumerate(zip((row.left, row.right), pair_points)):
-                trace = self.proof.pieces[side.piece].traces[side.edge]
-                points = trace.points[::-1] if index == 1 and row.reverse else trace.points
+                points = walking.walk_span_points(
+                    self.proof.pieces[side.piece], side,
+                    reverse=(index == 1 and row.reverse))
                 if len(points) > 1:
                     canvas.create_line(*coords(side.piece, points), fill=PAIR[index], width=2, arrow="last")
                 x, y = xy(side.piece, point)
                 canvas.create_oval(x - 5, y - 5, x + 5, y + 5, outline=PAIR[index], fill="white", width=2)
+
+        # Blocked facing attempts stay visible in situ on the source neck arc.
+        for result in self.proof.facing_results.values():
+            if result.ok or not result.ring:
+                continue
+            source_key = result.spec.piece
+            if source_key not in offsets:
+                continue
+            canvas.create_polygon(*coords(source_key, result.ring), fill="",
+                                  outline="#b3261e", width=1.6, dash=(5, 3))
+            for endpoint in (result.arc[0], result.arc[-1]):
+                x, y = xy(source_key, endpoint)
+                canvas.create_oval(x - 4, y - 4, x + 4, y + 4, outline="#b3261e", width=2)
+            if result.problem is not None and result.problem.location is not None:
+                location = result.problem.location
+                x, y = xy(source_key, location.point)
+                canvas.create_text(x + 6, y - 8,
+                                   text=f"blocked f={location.fraction:.2f}",
+                                   anchor="w", fill="#b3261e", font=("TkDefaultFont", 8, "bold"))
 
         active = self.proof.pieces[selected]
         for name, point in active.points.items():
